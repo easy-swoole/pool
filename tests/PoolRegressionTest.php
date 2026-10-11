@@ -298,4 +298,62 @@ class PoolRegressionTest extends TestCase
         }
     }
 
+    public function testEqualMinimumAndMaximumConfiguration(): void
+    {
+        $config = new Config(['minObjectNum' => 1, 'maxObjectNum' => 1]);
+        $this->assertSame(1, $config->getMinObjectNum());
+        $this->assertSame(1, $config->getMaxObjectNum());
+        $config = (new Config())->setMinObjectNum(1)->setMaxObjectNum(1);
+        $this->assertSame(1, $config->getMaxObjectNum());
+        $config->setMaxObjectNum(2)->setMinObjectNum(2);
+        $this->assertSame(2, $config->getMinObjectNum());
+    }
+
+    public function testSingleConnectionPoolReusesItsOnlyObject(): void
+    {
+        Coroutine\run(function () {
+            $pool = new RegressionPool(new Config([
+                'minObjectNum' => 1, 'maxObjectNum' => 1, 'intervalCheckTime' => 0,
+            ]));
+            try {
+                $this->assertSame(1, $pool->keepMin());
+                $first = $pool->getObj();
+                try {
+                    $pool->getObj(0.001);
+                    $this->fail('Expected pool exhaustion');
+                } catch (\EasySwoole\Pool\Exception\PoolEmpty $error) {
+                    $this->assertSame(1, $pool->attempts);
+                }
+                $this->assertTrue($pool->recycleObj($first));
+                $second = $pool->defer();
+                $this->assertSame($first, $second);
+                $this->assertSame($second, $pool->defer());
+                $pool->checkNow();
+                $this->assertSame(1, $pool->attempts);
+                $this->assertTrue($pool->recycleObj($second));
+            } finally { $pool->destroy(); }
+        });
+    }
+
+    public function testInvalidObjectCountConfigurationsRemainRejected(): void
+    {
+        $invalid = [
+            fn () => new Config(['minObjectNum' => 2, 'maxObjectNum' => 1]),
+            fn () => new Config(['minObjectNum' => 0, 'maxObjectNum' => 0]),
+            fn () => new Config(['minObjectNum' => -1]),
+            fn () => (new Config())->setMinObjectNum(17),
+            fn () => (new Config())->setMaxObjectNum(7),
+            fn () => (new Config())->setMinObjectNum(-1),
+            fn () => (new Config())->setMaxObjectNum(0),
+        ];
+        foreach ($invalid as $makeConfig) {
+            try {
+                $makeConfig();
+                $this->fail('Expected invalid object counts to be rejected');
+            } catch (\EasySwoole\Pool\Exception\Exception $error) {
+                $this->assertNotSame('', $error->getMessage());
+            }
+        }
+    }
+
 }

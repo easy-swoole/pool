@@ -133,7 +133,15 @@ $config->setIntervalCheckBatchSize(2)
     ->setExtraConf(['endpoint' => 'service.example']);
 ```
 
-`minObjectNum` 必须严格小于 `maxObjectNum`，两者相等也会被拒绝。使用 setter 降低最大数量时，应先降低最小数量；更建议用构造数组一起设置。业务应保证 `0 <= minObjectNum < maxObjectNum`；当前代码没有对所有负数或非法时间值做完整校验。
+`minObjectNum` 可以等于 `maxObjectNum`，例如设为 `1` / `1` 创建单连接池。使用 setter 降低最大数量时，应先降低最小数量；更建议用构造数组一起设置。配置要求 `0 <= minObjectNum <= maxObjectNum` 且 `maxObjectNum >= 1`；数量越界会抛异常，时间值仍需要业务合理设置。
+
+```php
+$singleConfig = new Config(['minObjectNum' => 1, 'maxObjectNum' => 1]);
+// 或先降低最小数量，再降低最大数量。
+$singleConfig = (new Config())->setMinObjectNum(1)->setMaxObjectNum(1);
+```
+
+单连接池需要及时归还对象；同一协程持有唯一对象时再次 `getObj()` 或嵌套 `invoke()` 可能等待超时。`defer()` 在同一协程中复用已有对象。
 
 旧版本示例中的 `maxIdleTime`、`loadAverageTime` 不是当前配置项，当前也没有 `idleCheck()`。这里的缩容是根据平均等待时间判断，不是按对象闲置时长淘汰。
 

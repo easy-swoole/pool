@@ -51,7 +51,10 @@ class Config extends SplBean
 
     public function setMaxObjectNum(int $maxObjectNum): Config
     {
-        if($this->minObjectNum >= $maxObjectNum){
+        if ($maxObjectNum < 1) {
+            throw new Exception('max num must be positive');
+        }
+        if($this->minObjectNum > $maxObjectNum){
             throw new Exception('min num is bigger than max');
         }
         $this->maxObjectNum = $maxObjectNum;
@@ -102,7 +105,10 @@ class Config extends SplBean
 
     public function setMinObjectNum(int $minObjectNum): Config
     {
-        if($minObjectNum >= $this->maxObjectNum){
+        if ($minObjectNum < 0) {
+            throw new Exception('min num must not be negative');
+        }
+        if($minObjectNum > $this->maxObjectNum){
             throw new Exception('min num is bigger than max');
         }
         $this->minObjectNum = $minObjectNum;
@@ -111,10 +117,16 @@ class Config extends SplBean
 
     protected function initialize(): void
     {
+        if ($this->maxObjectNum < 1) {
+            throw new Exception('max num must be positive');
+        }
+        if ($this->minObjectNum < 0) {
+            throw new Exception('min num must not be negative');
+        }
         if ($this->intervalCheckBatchSize < 1) {
             throw new Exception('interval check batch size must be positive');
         }
-        if($this->minObjectNum >= $this->maxObjectNum){
+        if($this->minObjectNum > $this->maxObjectNum){
             throw new Exception('min num is bigger than max');
         }
     }
