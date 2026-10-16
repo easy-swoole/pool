@@ -356,4 +356,70 @@ class PoolRegressionTest extends TestCase
         }
     }
 
+    public function testRepeatedManualDeferRecycleDoesNotAccumulateCallbacks(): void
+    {
+        Coroutine\run(function () {
+            $pool = $this->pool(0);
+            $done = new Channel(1);
+            $failure = null;
+            $registration = new \ReflectionProperty(AbstractPool::class, 'deferRegistered');
+            Coroutine::create(function () use ($pool, $done, &$failure, $registration) {
+                // Runs after the pool callback because coroutine defers are LIFO.
+                Coroutine::defer(function () use ($done) { $done->push(true); });
+                try {
+                    $pool->recycleObj($pool->defer());
+                    $start = memory_get_usage();
+                    for ($i = 0; $i < 10000; $i++) {
+                        $pool->recycleObj($pool->defer());
+                    }
+                    $this->assertLessThan(512 * 1024, memory_get_usage() - $start);
+                    $this->assertCount(1, $registration->getValue($pool));
+                    // Leave an object borrowed for the single exit callback.
+                    $object = $pool->defer();
+                    $this->assertSame($object, $pool->defer());
+                } catch (\Throwable $error) { $failure = $error; }
+            });
+            try {
+                $this->assertTrue($done->pop(3));
+                if ($failure) { throw $failure; }
+                $this->assertSame([], $registration->getValue($pool));
+                $object = $pool->getObj(0.01);
+                $this->assertSame(1, $pool->attempts);
+                $pool->recycleObj($object);
+            } finally { $pool->destroy(); }
+        });
+    }
+
+    public function testDeferRegistrationSurvivesUnsetAndReset(): void
+    {
+        Coroutine\run(function () {
+            $pool = $this->pool(0);
+            $done = new Channel(1);
+            $failure = null;
+            Coroutine::create(function () use ($pool, $done, &$failure) {
+                Coroutine::defer(function () use ($done) { $done->push(true); });
+                try {
+                    $first = $pool->defer();
+                    $this->assertTrue($pool->unsetObj($first));
+                    $second = $pool->defer();
+                    $this->assertNotSame($first, $second);
+                    $pool->recycleObj($second);
+                    $pool->reset();
+                    $pool->defer();
+                    $registration = new \ReflectionProperty(AbstractPool::class, 'deferRegistered');
+                    $this->assertCount(1, $registration->getValue($pool));
+                } catch (\Throwable $error) { $failure = $error; }
+            });
+            try {
+                $this->assertTrue($done->pop(3));
+                if ($failure) { throw $failure; }
+                $registration = new \ReflectionProperty(AbstractPool::class, 'deferRegistered');
+                $this->assertSame([], $registration->getValue($pool));
+                $object = $pool->getObj(0.01);
+                $this->assertSame(3, $pool->attempts);
+                $pool->recycleObj($object);
+            } finally { $pool->destroy(); }
+        });
+    }
+
 }

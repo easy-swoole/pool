@@ -22,6 +22,7 @@ abstract class AbstractPool
     private bool $destroy = false;
     private bool $intervalCheckRunning = false;
     private array $deferContextObj = [];
+    private array $deferRegistered = [];
     private array $getObjWaitTimeInfo = [];
     private array $objectUseTimesInfo = [];
 
@@ -346,6 +347,7 @@ abstract class AbstractPool
         $this->createdNum = 0;
         $this->destroy = false;
         $this->deferContextObj = [];
+        // Registered coroutine callbacks remain active across reset().
         $this->objHashInPool = [];
         return $this;
     }
@@ -375,13 +377,21 @@ abstract class AbstractPool
         $obj = $this->getObj($timeout);
         if ($obj) {
             $this->deferContextObj[$cid] = $obj;
-            Coroutine::defer(function () use ($cid) {
-                if (isset($this->deferContextObj[$cid])) {
-                    $obj = $this->deferContextObj[$cid];
-                    unset($this->deferContextObj[$cid]);
-                    $this->recycleObj($obj);
-                }
-            });
+            // Manual recycle/unset clears the object, but not the exit callback.
+            if (!isset($this->deferRegistered[$cid])) {
+                $this->deferRegistered[$cid] = true;
+                Coroutine::defer(function () use ($cid) {
+                    try {
+                        if (isset($this->deferContextObj[$cid])) {
+                            $obj = $this->deferContextObj[$cid];
+                            unset($this->deferContextObj[$cid]);
+                            $this->recycleObj($obj);
+                        }
+                    } finally {
+                        unset($this->deferRegistered[$cid]);
+                    }
+                });
+            }
             return $obj;
         } else {
             throw new PoolEmpty( "pool is empty");
