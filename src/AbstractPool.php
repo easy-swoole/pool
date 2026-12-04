@@ -21,6 +21,7 @@ abstract class AbstractPool
     private int|null $loadAverageTimerId = null;
     private bool $destroy = false;
     private bool $intervalCheckRunning = false;
+    private bool $loadShrinkRunning = false;
     private array $deferContextObj = [];
     private array $deferRegistered = [];
     private array $getObjWaitTimeInfo = [];
@@ -38,7 +39,7 @@ abstract class AbstractPool
     }
 
     /*
-     * tryTimes为出现异常尝试次数
+     * tryTimes 为借用前检查失败后的额外重试次数
      */
     /**
      * @throws \Throwable
@@ -47,66 +48,49 @@ abstract class AbstractPool
      */
     public function getObj(float|null $timeout = null, int $tryTimes = 3):?ObjectInterface
     {
-        if ($this->destroy) {
-            throw new Exception("pool is already destroyed");
-        }
-
-        $this->init();
-
-        if ($timeout === null) {
-            $timeout = $this->getConfig()->getGetObjectTimeout();
-        }
-
-        if($this->poolChannel->isEmpty()){
-            $this->initObject();
-        }
-
-        //记录pop等待耗时
-        $start = microtime(true);
-        /** @var ObjectInterface $object */
-        $object = $this->poolChannel->pop($timeout);
-        $timeKey = time();
-        $takeTime = microtime(true) - $start;
-        if(isset($this->getObjWaitTimeInfo[$timeKey])){
-            $this->getObjWaitTimeInfo[$timeKey] += $takeTime;
-        }else{
-            $this->getObjWaitTimeInfo[$timeKey] = $takeTime;
-        }
-
-        if(empty($object)){
-            throw new PoolEmpty();
-        }
-
-        $hash = spl_object_hash($object);
-        //标记该对象已经被使用，不在pool中
-        $this->objHashInPool[$hash] = false;
-        try {
-            if ($object->beforeUse() === false) {
-                $this->unsetObj($object);
-                if ($tryTimes <= 0) {
-                    return null;
-                } else {
-                    $tryTimes--;
-                    return $this->getObj($timeout, $tryTimes);
-                }
+        while (true) {
+            if ($this->destroy) {
+                throw new Exception("pool is already destroyed");
             }
-        } catch (\Throwable $throwable) {
+
+            $this->init();
+            $timeout ??= $this->getConfig()->getGetObjectTimeout();
+
+            if ($this->poolChannel->isEmpty()) {
+                $this->initObject();
+            }
+
+            // 记录每次出队的等待耗时，包括失败的尝试。
+            $start = microtime(true);
+            $object = $this->poolChannel->pop($timeout);
+            $timeKey = time();
+            $takeTime = microtime(true) - $start;
+            $this->getObjWaitTimeInfo[$timeKey] = ($this->getObjWaitTimeInfo[$timeKey] ?? 0) + $takeTime;
+
+            if (!$object) {
+                throw new PoolEmpty();
+            }
+
+            $this->objHashInPool[spl_object_hash($object)] = false;
+            $checkError = null;
+            try {
+                $usable = $object->beforeUse();
+            } catch (\Throwable $throwable) {
+                $usable = false;
+                $checkError = $throwable;
+            }
+
+            if ($usable) {
+                $this->objectUseTimesInfo[$timeKey] = ($this->objectUseTimesInfo[$timeKey] ?? 0) + 1;
+                return $object;
+            }
+
             $this->unsetObj($object);
             if ($tryTimes <= 0) {
-                throw $throwable;
-            } else {
-                $tryTimes--;
-                return $this->getObj($timeout, $tryTimes);
+                throw $checkError ?? new Exception("pool object failed beforeUse check");
             }
+            $tryTimes--;
         }
-
-        if(isset($this->objectUseTimesInfo[$timeKey])){
-            $this->objectUseTimesInfo[$timeKey] += 1;
-        }else{
-            $this->objectUseTimesInfo[$timeKey] = 1;
-        }
-
-        return $object;
     }
 
     /*
@@ -238,26 +222,18 @@ abstract class AbstractPool
     public function keepMin(?int $num = null): int
     {
         $currentAdd = 0;
-        if($num == null){
-            $num = $this->getConfig()->getMinObjectNum();
-        }
-        if ($this->createdNum <= $num) {
-            $left = $num - $this->createdNum;
-            while ($left >= 1) {
-                try {
-                    if (!$this->initObject()) {
-                        break;
-                    }
-                }catch (\Throwable $throwable){
-                    // 非关键位置没必要抛出异常导致进程意外结束
-                    $class = static::class;
-                    trigger_error("{$class} createObject() error,{$throwable->getMessage()}");
+        $num ??= $this->getConfig()->getMinObjectNum();
+        while ($this->createdNum < $num) {
+            try {
+                if (!$this->initObject()) {
                     break;
                 }
-
-                $left--;
-                $currentAdd++;
+            } catch (\Throwable $throwable) {
+                $class = static::class;
+                trigger_error("{$class} createObject() error,{$throwable->getMessage()}");
+                break;
             }
+            $currentAdd++;
         }
         return $currentAdd;
     }
@@ -407,29 +383,50 @@ abstract class AbstractPool
                     $this->intervalCheck();
                 });
             }
-            $this->loadAverageTimerId = Timer::tick(5*1000,function (){
-                $average = $this->getLoadAverageTime();
-                if($this->getConfig()->getWaitLoadAverageTime() > $average){
-                    //负载小。尝试回收链接百分之10的链接
-                    $decNum = intval($this->createdNum * 0.1);
-                    if($decNum == 0){
-                        $decNum = 1;
-                    }
-                    if( ($this->createdNum - $decNum) >= $this->getConfig()->getMinObjectNum()){
-                        while ($decNum > 0){
-                            /** @var ObjectInterface $t */
-                            $t = $this->poolChannel->pop(0.001);
-                            if($t){
-                                $this->objHashInPool[spl_object_hash($t)] = false;
-                                $this->unsetObj($t);
-                            }else{
-                                break;
-                            }
-                            $decNum--;
-                        }
-                    }
-                }
+            $this->loadAverageTimerId = Timer::tick(5000, function () {
+                $this->shrinkOnLowLoad();
             });
+        }
+    }
+
+    private function shrinkOnLowLoad(): void
+    {
+        $channel = $this->poolChannel;
+        if ($this->destroy || !$channel || $this->loadShrinkRunning) {
+            return;
+        }
+
+        $this->loadShrinkRunning = true;
+        try {
+            $average = $this->getLoadAverageTime();
+            $config = $this->getConfig();
+            if (!($config->getWaitLoadAverageTime() > $average)) {
+                return;
+            }
+            // getLoadAverageTime() has trimmed both arrays to the current window.
+            if (array_sum($this->getObjWaitTimeInfo) > 0 && array_sum($this->objectUseTimesInfo) === 0) {
+                return;
+            }
+
+            $min = $config->getMinObjectNum();
+            $remaining = min($this->createdNum - $min, max(1, (int) ($this->createdNum * 0.1)));
+            while (
+                $remaining > 0
+                && !$this->destroy
+                && $this->poolChannel === $channel
+                && $this->createdNum > $min
+                && !$channel->isEmpty()
+            ) {
+                $object = $channel->pop(0.001);
+                if (!$object) {
+                    break;
+                }
+                $this->objHashInPool[spl_object_hash($object)] = false;
+                $this->unsetObj($object);
+                $remaining--;
+            }
+        } finally {
+            $this->loadShrinkRunning = false;
         }
     }
 

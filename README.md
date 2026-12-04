@@ -169,9 +169,6 @@ $singleConfig = (new Config())->setMinObjectNum(1)->setMaxObjectNum(1);
 
 ```php
 $object = $pool->getObj(0.5);
-if ($object === null) {
-    throw new RuntimeException('对象不可用');
-}
 try {
     $result = $object->execute();
 } finally {
@@ -181,12 +178,12 @@ try {
 
 失败结果需要区分：
 
-- Channel 获取失败（例如池耗尽后等待超时）抛出 `EasySwoole\Pool\Exception\PoolEmpty`，不是返回 `null`。
-- `beforeUse()` 返回 `false` 且重试耗尽时，`getObj()` 可以返回 `null`；检查抛异常且耗尽重试时，异常向外传播。
+- Channel 获取失败（例如池耗尽后等待超时）抛出 `EasySwoole\Pool\Exception\PoolEmpty`。
+- 重试耗尽时，最后一次 `beforeUse()` 返回 `false` 会抛出 `EasySwoole\Pool\Exception\Exception`（`pool object failed beforeUse check`）。如果最后一次检查抛出异常，则向调用方传播该异常。
 - `createObject()` 异常直接向调用方传播，不受 `tryTimes` 控制。
 - 池已销毁时抛出 `EasySwoole\Pool\Exception\Exception`。
 
-`tryTimes` 控制借用前检查失败后的重试，不是建连失败重试策略。当前实现使用递归，且递归调用可能位于外层异常捕获范围内，不应把它当作所有混合失败场景的严格总尝试次数保证。
+`tryTimes` 指首次借用前检查失败后允许的额外重试次数。设为 `0` 时只检查一次。每次检查失败都会淘汰该对象，随后才决定是否重试。重试期间的建连异常和 Channel 获取失败直接向调用方传播。
 
 ### recycleObj 与 unsetObj
 
@@ -239,7 +236,7 @@ $added = $pool->keepMin();  // 按 minObjectNum 补充。
 $added = $pool->keepMin(10); // 补充到目标总数量，受 maxObjectNum 限制。
 ```
 
-返回本次补充的数量，不是当前空闲数量。建连逐个执行，慢建连会拉长预热耗时；已借出的对象和创建中的名额也计入总数量。创建失败会报告错误并停止本次补充，不保证达到目标。当前 `keepMin(0)` 因宽松空值判断会使用配置中的最小数量；要不预热，应不调用此方法或将 `minObjectNum` 配为 `0`。
+返回本次补充的数量，不是当前空闲数量。建连逐个执行，慢建连会拉长预热耗时；已借出的对象和创建中的名额也计入总数量。创建失败会报告错误并停止本次补充，不保证达到目标。省略参数或传入 `null` 时使用配置中的最小数量。显式传入 `0` 时不会创建对象。每次补充前都会重新读取当前总数量。
 
 构造池不会立即建连。首次借用通常按需创建一个对象，不会自动一次性填满最小数量。服务需要预热时，在 worker 启动后的协程中调用 `keepMin()`；不要在 fork 前创建实际网络连接。
 
@@ -257,9 +254,9 @@ $added = $pool->keepMin(10); // 补充到目标总数量，受 maxObjectNum 限�
 
 ## 自动缩容与状态
 
-初始化后另有一个固定 5 秒周期的负载定时器，不受 `intervalCheckTime` 控制。它使用最近 15 个按秒分桶的 Channel 等待时间，除以成功借用次数；低于 `waitLoadAverageTime` 时尝试回收总数量的 10%（向下取整，至少 1 个），计划回收后需仍不少于 `minObjectNum`，且只能取走空闲对象。
+初始化后另有一个固定 5 秒周期的负载定时器，不受 `intervalCheckTime` 控制。它使用最近 15 个按秒分桶的 Channel 等待时间，除以成功借用次数。平均耗时低于 `waitLoadAverageTime` 时，尝试回收总数量的 10%（向下取整，至少 1 个），回收数量以超出 `minObjectNum` 的部分为限，且只能取走空闲对象。缩容轮次不会重叠，每次回收前都会重新检查总数量。
 
-将 `waitLoadAverageTime` 设为 `0` 可阻止当前实现的低负载缩容判断成立，但定时器仍会运行。没有成功借用时，平均值返回 `0`；只出现超时的区间不能据此判断负载很低。
+没有成功借用时，状态中的平均耗时仍为 `0.0`。如果该窗口有等待记录但没有成功借用，定时器会跳过当轮缩容。将 `waitLoadAverageTime` 设为 `0` 可禁用缩容，定时器仍会运行。
 
 ```php
 $state = $pool->status();

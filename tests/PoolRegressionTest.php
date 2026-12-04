@@ -4,6 +4,7 @@ namespace EasySwoole\Pool\Tests;
 
 use EasySwoole\Pool\AbstractPool;
 use EasySwoole\Pool\Config;
+use EasySwoole\Pool\Exception\Exception as PoolException;
 use EasySwoole\Pool\ObjectInterface;
 use PHPUnit\Framework\TestCase;
 use Swoole\Coroutine;
@@ -16,8 +17,13 @@ class RegressionObject implements ObjectInterface
     public $checkCallback = null;
     public ?\Closure $beforeUseCallback = null;
     public ?\Closure $restoreCallback = null;
+    public ?\Closure $gcCallback = null;
 
-    public function gc() { $this->gcCount++; }
+    public function gc()
+    {
+        $this->gcCount++;
+        ($this->gcCallback)?->__invoke();
+    }
     public function objectRestore()
     {
         ($this->restoreCallback)?->__invoke();
@@ -25,8 +31,7 @@ class RegressionObject implements ObjectInterface
 
     public function beforeUse(): bool
     {
-        ($this->beforeUseCallback)?->__invoke();
-        return true;
+        return ($this->beforeUseCallback)?->__invoke() ?? true;
     }
     public function intervalCheck(): bool
     {
@@ -41,6 +46,7 @@ class RegressionPool extends AbstractPool
     public function checkNow(): void { $this->intervalCheck(); }
     public bool $failNext = false;
     public bool $slow = false;
+    public ?\Closure $createCallback = null;
 
     protected function createObject(): ObjectInterface
     {
@@ -52,7 +58,7 @@ class RegressionPool extends AbstractPool
             $this->failNext = false;
             throw new \RuntimeException('creation failed');
         }
-        return new RegressionObject();
+        return ($this->createCallback)?->__invoke() ?? new RegressionObject();
     }
 }
 
@@ -243,6 +249,141 @@ class PoolRegressionTest extends TestCase
         });
     }
 
+    public function testBorrowCheckFailuresExhaustRetryBudget(): void
+    {
+        Coroutine\run(function () {
+            $pool = $this->pool(0);
+            $rejected = [];
+            $pool->createCallback = static function () use (&$rejected): RegressionObject {
+                $object = new RegressionObject();
+                $object->beforeUseCallback = static fn (): bool => false;
+                $rejected[] = $object;
+                return $object;
+            };
+            try {
+                $pool->getObj(tryTimes: 2);
+                $this->fail('Expected borrow check failure');
+            } catch (PoolException $error) {
+                $this->assertSame('pool object failed beforeUse check', $error->getMessage());
+                $this->assertSame(3, $pool->attempts);
+                $this->assertSame([1, 1, 1], array_column($rejected, 'gcCount'));
+                $this->assertPoolCounts($pool, 0, 0, 0);
+            } finally {
+                $pool->destroy();
+            }
+        });
+    }
+
+    public function testBorrowRetryPropagatesCreationFailure(): void
+    {
+        Coroutine\run(function () {
+            $pool = $this->pool(0);
+            $expected = new \RuntimeException('creation on retry failed');
+            $pool->createCallback = static function () use ($pool, $expected): RegressionObject {
+                if ($pool->attempts === 3) {
+                    throw $expected;
+                }
+                $object = new RegressionObject();
+                $object->beforeUseCallback = static fn (): bool => $pool->attempts > 3;
+                return $object;
+            };
+            try {
+                $pool->getObj(tryTimes: 3);
+                $this->fail('Expected creation failure');
+            } catch (\RuntimeException $error) {
+                $this->assertSame($expected, $error);
+                $this->assertSame(3, $pool->attempts);
+                $this->assertPoolCounts($pool, 0, 0, 0);
+            } finally {
+                $pool->destroy();
+            }
+        });
+    }
+
+    public function testBorrowRetryChecksWhetherPoolWasDestroyed(): void
+    {
+        Coroutine\run(function () {
+            $pool = $this->pool(0);
+            $object = new RegressionObject();
+            $object->beforeUseCallback = static function () use ($pool): bool {
+                $pool->destroy();
+                return false;
+            };
+            $pool->createCallback = static fn (): RegressionObject => $object;
+
+            try {
+                $pool->getObj(tryTimes: 1);
+                $this->fail('Expected destroyed pool exception on retry');
+            } catch (PoolException $error) {
+                $this->assertSame('pool is already destroyed', $error->getMessage());
+                $this->assertSame(1, $pool->attempts);
+                $this->assertSame(1, $object->gcCount);
+            } finally {
+                $pool->destroy();
+            }
+        });
+    }
+
+    public function testBorrowCheckPropagatesFinalException(): void
+    {
+        Coroutine\run(function () {
+            $pool = $this->pool(0);
+            $expected = new \RuntimeException('last check failed');
+            $pool->createCallback = static function () use ($pool, $expected): RegressionObject {
+                $object = new RegressionObject();
+                $object->beforeUseCallback = static function () use ($pool, $expected): bool {
+                    if ($pool->attempts === 2) {
+                        throw $expected;
+                    }
+                    return false;
+                };
+                return $object;
+            };
+            try {
+                $pool->getObj(tryTimes: 1);
+                $this->fail('Expected borrow check exception');
+            } catch (\RuntimeException $error) {
+                $this->assertSame($expected, $error);
+                $this->assertSame(2, $pool->attempts);
+                $this->assertPoolCounts($pool, 0, 0, 0);
+            } finally {
+                $pool->destroy();
+            }
+        });
+    }
+
+    public function testKeepMinRespectsZeroAndConcurrentReservations(): void
+    {
+        Coroutine\run(function () {
+            $pool = new RegressionPool(new Config([
+                'minObjectNum' => 2, 'maxObjectNum' => 4, 'intervalCheckTime' => 0,
+            ]));
+            $firstAdded = null;
+            try {
+                $this->assertSame(0, $pool->keepMin(0));
+                $this->assertSame(0, $pool->attempts);
+                $pool->createCallback = static function () use ($pool): RegressionObject {
+                    if ($pool->attempts === 1) {
+                        Coroutine::suspend();
+                    }
+                    return new RegressionObject();
+                };
+                $cid = Coroutine::create(static function () use ($pool, &$firstAdded): void {
+                    $firstAdded = $pool->keepMin();
+                });
+                try {
+                    $this->assertSame(1, $pool->keepMin());
+                } finally {
+                    Coroutine::resume($cid);
+                }
+                $this->assertSame(1, $firstAdded);
+                $this->assertPoolCounts($pool, 2, 2, 0);
+            } finally {
+                $pool->destroy();
+            }
+        });
+    }
+
     public function testDestroyCollectsIdleObjectsExactlyOnce(): void
     {
         Coroutine\run(function () {
@@ -297,6 +438,115 @@ class PoolRegressionTest extends TestCase
                 $pool->destroy();
             }
             $this->assertSame(1, $object->gcCount);
+        });
+    }
+
+    public function testLoadShrinkSkipsWindowWithWaitingButNoSuccessfulBorrow(): void
+    {
+        Coroutine\run(function () {
+            $pool = $this->pool(0);
+            $shrink = new \ReflectionMethod(AbstractPool::class, 'shrinkOnLowLoad');
+            try {
+                $pool->keepMin(1);
+                $now = time();
+                $waitTimes = new \ReflectionProperty(AbstractPool::class, 'getObjWaitTimeInfo');
+                $useTimes = new \ReflectionProperty(AbstractPool::class, 'objectUseTimesInfo');
+                $waitTimes->setValue($pool, [$now => 0.03, $now - 15 => 0.001]);
+                $useTimes->setValue($pool, [$now - 15 => 1]);
+
+                $shrink->invoke($pool);
+                $this->assertSame(0.0, $pool->status()['loadAverageTime']);
+                $this->assertPoolCounts($pool, 1, 1, 0);
+
+                $waitTimes->setValue($pool, [$now - 15 => 0.03]);
+                $shrink->invoke($pool);
+                $this->assertPoolCounts($pool, 0, 0, 0);
+            } finally {
+                $pool->destroy();
+            }
+        });
+    }
+
+    public function testLoadShrinkClampsBatchAndSkipsOverlappingRun(): void
+    {
+        Coroutine\run(function () {
+            $pool = new RegressionPool(new Config([
+                'minObjectNum' => 19, 'maxObjectNum' => 20, 'intervalCheckTime' => 0,
+            ]));
+            $shrink = new \ReflectionMethod(AbstractPool::class, 'shrinkOnLowLoad');
+            $first = new RegressionObject();
+            $first->gcCallback = static function (): void {
+                Coroutine::suspend();
+            };
+            $pool->createCallback = static fn (): RegressionObject =>
+                $pool->attempts === 1 ? $first : new RegressionObject();
+
+            try {
+                $this->assertSame(20, $pool->keepMin(20));
+                $cid = Coroutine::create(static function () use ($pool, $shrink): void {
+                    $shrink->invoke($pool);
+                });
+                try {
+                    $this->assertPoolCounts($pool, 20, 19, 1);
+                    $shrink->invoke($pool);
+                    $this->assertPoolCounts($pool, 20, 19, 1);
+                } finally {
+                    if (Coroutine::exists($cid)) {
+                        Coroutine::resume($cid);
+                    }
+                }
+                $this->assertPoolCounts($pool, 19, 19, 0);
+
+                $pool->getConfig()->setMinObjectNum(18);
+                $shrink->invoke($pool);
+                $this->assertPoolCounts($pool, 18, 18, 0);
+            } finally {
+                $first->gcCallback = null;
+                $pool->destroy();
+            }
+        });
+    }
+
+    public function testLoadShrinkStopsWhenDestroyStarts(): void
+    {
+        Coroutine\run(function () {
+            $pool = new RegressionPool(new Config([
+                'minObjectNum' => 0, 'maxObjectNum' => 20, 'intervalCheckTime' => 0,
+            ]));
+            $shrink = new \ReflectionMethod(AbstractPool::class, 'shrinkOnLowLoad');
+            $objects = [new RegressionObject(), new RegressionObject(), new RegressionObject()];
+            foreach (array_slice($objects, 0, 2) as $object) {
+                $object->gcCallback = static function (): void {
+                    Coroutine::suspend();
+                };
+            }
+            $pool->createCallback = static fn (): RegressionObject =>
+                $objects[$pool->attempts - 1] ?? new RegressionObject();
+
+            $shrinkCid = null;
+            $destroyCid = null;
+            try {
+                $pool->keepMin(20);
+                $shrinkCid = Coroutine::create(static fn () => $shrink->invoke($pool));
+                $destroyCid = Coroutine::create(static fn () => $pool->destroy());
+
+                $this->assertSame([1, 1, 0], array_column($objects, 'gcCount'));
+                Coroutine::resume($shrinkCid);
+                $this->assertSame([1, 1, 0], array_column($objects, 'gcCount'));
+                Coroutine::resume($destroyCid);
+                $this->assertSame([1, 1, 1], array_column($objects, 'gcCount'));
+                $this->assertPoolCounts($pool, 0, 0, 0);
+            } finally {
+                foreach ($objects as $object) {
+                    $object->gcCallback = null;
+                }
+                foreach ([$shrinkCid, $destroyCid] as $cid) {
+                    if ($cid !== null && Coroutine::exists($cid)) {
+                        Coroutine::resume($cid);
+                    }
+                }
+                $pool->destroy();
+            }
         });
     }
 
