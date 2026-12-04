@@ -263,16 +263,20 @@ $added = $pool->keepMin(10); // 补充到目标总数量，受 maxObjectNum 限�
 
 ```php
 $state = $pool->status();
-// ['createdNum' => 2, 'loadAverageTime' => 0.0]
+// ['createdNum' => 2, 'idleNum' => 1, 'busyNum' => 1, 'loadAverageTime' => 0.0]
 $config = $pool->getConfig();
 ```
 
-`status()` 当前只返回这两个字段：
+`status()` 提供只读的连接池状态。读取时不会初始化池、创建对象或定时器、执行健康检查，也不会移动队列中的对象。队列尚未创建时，`idleNum` 为 `0`。
 
-- `createdNum`：登记/预占的总对象数量，包含借出、空闲及创建中的名额。
-- `loadAverageTime`：平均 Channel 等待秒数，四舍五入到两位小数。不包含建连及 `beforeUse()` 时间，毫秒级等待可能显示为 `0.0`。
+| 字段 | 含义 |
+| --- | --- |
+| `createdNum` | 当前已登记或预占的容量数量（整数），包含创建中已预占的名额。 |
+| `idleNum` | 空闲队列中的对象数量（整数）。 |
+| `busyNum` | 已登记但不在空闲队列中的容量数量（整数），即 `createdNum - idleNum`。包含创建、借用前检查、业务持有、归还清理、出队接受定期健康检查及销毁过程中尚未释放的容量。这个值无法反映正在执行业务或 SQL 的数量。 |
+| `loadAverageTime` | 平均 Channel 等待耗时（浮点数，单位为秒），四舍五入到小数点后两位。统计范围为 Channel 出队等待，毫秒级等待可能显示为 `0.0`。 |
 
-没有 `created`、`inuse`、`max`、`min` 等状态字段。最大/最小配置通过 `getConfig()` 读取；当前没有公开的空闲数、等待者数接口。
+容量配置可通过 `getConfig()` 读取。
 
 ## 池管理器
 

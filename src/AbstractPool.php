@@ -462,8 +462,12 @@ abstract class AbstractPool
 
     function status():array
     {
+        $idleNum = $this->poolChannel?->length() ?? 0;
+
         return [
             'createdNum' => $this->createdNum,
+            'idleNum' => $idleNum,
+            'busyNum' => $this->createdNum - $idleNum,
             'loadAverageTime'=>round($this->getLoadAverageTime(),2),
         ];
     }

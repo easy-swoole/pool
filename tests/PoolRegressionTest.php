@@ -14,10 +14,20 @@ class RegressionObject implements ObjectInterface
     public int $gcCount = 0;
     public int $checkCount = 0;
     public $checkCallback = null;
+    public ?\Closure $beforeUseCallback = null;
+    public ?\Closure $restoreCallback = null;
 
     public function gc() { $this->gcCount++; }
-    public function objectRestore() {}
-    public function beforeUse(): bool { return true; }
+    public function objectRestore()
+    {
+        ($this->restoreCallback)?->__invoke();
+    }
+
+    public function beforeUse(): bool
+    {
+        ($this->beforeUseCallback)?->__invoke();
+        return true;
+    }
     public function intervalCheck(): bool
     {
         $this->checkCount++;
@@ -55,6 +65,125 @@ class PoolRegressionTest extends TestCase
             'maxObjectNum' => 2,
             'intervalCheckTime' => $interval,
         ]));
+    }
+
+    private function assertPoolCounts(RegressionPool $pool, int $created, int $idle, int $busy): void
+    {
+        $status = $pool->status();
+        $this->assertIsFloat($status['loadAverageTime']);
+        unset($status['loadAverageTime']);
+        $this->assertSame(['createdNum' => $created, 'idleNum' => $idle, 'busyNum' => $busy], $status);
+    }
+
+    public function testStatusDoesNotInitializePool(): void
+    {
+        Coroutine\run(function () {
+            $pool = $this->pool();
+            $this->assertSame([
+                'createdNum' => 0,
+                'idleNum' => 0,
+                'busyNum' => 0,
+                'loadAverageTime' => 0.0,
+            ], $pool->status());
+            $this->assertSame(0, $pool->attempts);
+            foreach (['poolChannel', 'intervalCheckTimerId', 'loadAverageTimerId'] as $property) {
+                $this->assertNull((new \ReflectionProperty(AbstractPool::class, $property))->getValue($pool));
+            }
+        });
+    }
+
+    public function testStatusPreservesBorrowedObjectsAndQueueOrder(): void
+    {
+        Coroutine\run(function () {
+            $pool = $this->pool();
+            try {
+                $first = $pool->getObj();
+                $this->assertPoolCounts($pool, 1, 0, 1);
+                $this->assertTrue($pool->recycleObj($first));
+                $this->assertPoolCounts($pool, 1, 1, 0);
+
+                $this->assertSame($first, $pool->getObj());
+                $second = $pool->getObj();
+                $this->assertNotSame($first, $second);
+                $this->assertPoolCounts($pool, 2, 0, 2);
+                $this->assertTrue($pool->recycleObj($second));
+
+                $this->assertPoolCounts($pool, 2, 1, 1);
+                $this->assertSame($pool->status(), $pool->status());
+                $this->assertTrue($pool->isPoolObject($first));
+                $this->assertFalse($pool->isInPool($first));
+                $this->assertTrue($pool->isInPool($second));
+                $this->assertTrue($pool->recycleObj($first));
+
+                $this->assertPoolCounts($pool, 2, 2, 0);
+                $this->assertSame($second, $pool->getObj());
+                $this->assertSame($first, $pool->getObj());
+                $this->assertTrue($pool->recycleObj($second));
+                $this->assertTrue($pool->recycleObj($first));
+
+                $pool->reset();
+                $this->assertPoolCounts($pool, 0, 0, 0);
+                $next = $pool->getObj();
+                $this->assertPoolCounts($pool, 1, 0, 1);
+                $this->assertTrue($pool->recycleObj($next));
+            } finally {
+                $pool->destroy();
+            }
+        });
+    }
+
+    public function testStatusCountsSuspendedBorrowCheckAndRestoreAsBusy(): void
+    {
+        Coroutine\run(function () {
+            $pool = $this->pool();
+            try {
+                $object = $pool->getObj();
+                $pool->recycleObj($object);
+                $suspend = static function (): void {
+                    Coroutine::suspend();
+                };
+                $object->beforeUseCallback = $suspend;
+                $object->restoreCallback = $suspend;
+                $borrowed = null;
+                $recycled = null;
+                $cid = Coroutine::create(function () use ($pool, &$borrowed, &$recycled) {
+                    $borrowed = $pool->getObj();
+                    $recycled = $pool->recycleObj($borrowed);
+                });
+
+                try {
+                    $this->assertNull($borrowed);
+                    $this->assertPoolCounts($pool, 1, 0, 1);
+                } finally {
+                    Coroutine::resume($cid);
+                }
+                try {
+                    $this->assertSame($object, $borrowed);
+                    $this->assertNull($recycled);
+                    $this->assertPoolCounts($pool, 1, 0, 1);
+                } finally {
+                    Coroutine::resume($cid);
+                }
+                $this->assertTrue($recycled);
+                $this->assertPoolCounts($pool, 1, 1, 0);
+            } finally {
+                $pool->destroy();
+            }
+        });
+    }
+
+    public function testStatusPreservesLoadAverageWindowAndRounding(): void
+    {
+        $pool = $this->pool();
+        $now = time();
+        $waitTimes = new \ReflectionProperty(AbstractPool::class, 'getObjWaitTimeInfo');
+        $useTimes = new \ReflectionProperty(AbstractPool::class, 'objectUseTimesInfo');
+        $waitTimes->setValue($pool, [$now => 0.012, $now - 1 => 0.04, $now - 15 => 5.0]);
+        $useTimes->setValue($pool, [$now - 1 => 2, $now - 15 => 1]);
+
+        // The current bucket has waiting time but no successful borrow.
+        $this->assertSame(0.03, $pool->status()['loadAverageTime']);
+        $this->assertSame(0.03, $pool->status()['loadAverageTime']);
     }
 
     public function testConcurrentCreationRespectsCapacity(): void
@@ -124,7 +253,7 @@ class PoolRegressionTest extends TestCase
             $pool->destroy();
             $this->assertSame(1, $object->gcCount);
             $this->assertFalse($pool->isPoolObject($object));
-            $this->assertSame(0, $pool->status()['createdNum']);
+            $this->assertPoolCounts($pool, 0, 0, 0);
             $pool->reset();
             $next = $pool->getObj();
             $pool->recycleObj($next);
@@ -159,7 +288,7 @@ class PoolRegressionTest extends TestCase
                 $this->assertSame(1, $object->gcCount);
                 $this->assertFalse($pool->isPoolObject($object));
                 $this->assertFalse($pool->isInPool($object));
-                $this->assertSame(0, $pool->status()['createdNum']);
+                $this->assertPoolCounts($pool, 0, 0, 0);
                 $this->assertFalse($pool->recycleObj($object));
                 $next = $pool->getObj();
                 $this->assertNotSame($object, $next);
