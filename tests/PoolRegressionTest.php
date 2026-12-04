@@ -498,6 +498,32 @@ class PoolRegressionTest extends TestCase
         });
     }
 
+    public function testLoadShrinkUsesUnroundedAverage(): void
+    {
+        Coroutine\run(function () {
+            $pool = $this->pool(0);
+            $shrink = new \ReflectionMethod(AbstractPool::class, 'shrinkOnLowLoad');
+            $waitTimes = new \ReflectionProperty(AbstractPool::class, 'getObjWaitTimeInfo');
+            $useCounts = new \ReflectionProperty(AbstractPool::class, 'objectUseTimesInfo');
+            try {
+                $pool->keepMin(1);
+                $now = time();
+                $waitTimes->setValue($pool, [$now => 0.002]);
+                $useCounts->setValue($pool, [$now => 1]);
+
+                $this->assertSame(0.0, $pool->status()['loadAverageTime']);
+                $shrink->invoke($pool);
+                $this->assertPoolCounts($pool, 1, 1, 0);
+
+                $waitTimes->setValue($pool, [$now => 0.0005]);
+                $shrink->invoke($pool);
+                $this->assertPoolCounts($pool, 0, 0, 0);
+            } finally {
+                $pool->destroy();
+            }
+        });
+    }
+
     public function testLoadShrinkClampsBatchAndSkipsOverlappingRun(): void
     {
         Coroutine\run(function () {

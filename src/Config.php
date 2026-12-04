@@ -37,9 +37,7 @@ class Config extends SplBean
 
     public function setIntervalCheckBatchSize(int $intervalCheckBatchSize): Config
     {
-        if ($intervalCheckBatchSize < 1) {
-            throw new Exception('interval check batch size must be positive');
-        }
+        $this->validatePositive($intervalCheckBatchSize, 'interval check batch size must be positive');
         $this->intervalCheckBatchSize = $intervalCheckBatchSize;
         return $this;
     }
@@ -51,12 +49,8 @@ class Config extends SplBean
 
     public function setMaxObjectNum(int $maxObjectNum): Config
     {
-        if ($maxObjectNum < 1) {
-            throw new Exception('max num must be positive');
-        }
-        if($this->minObjectNum > $maxObjectNum){
-            throw new Exception('min num is bigger than max');
-        }
+        $this->validatePositive($maxObjectNum, 'max num must be positive');
+        $this->validateObjectRange($this->minObjectNum, $maxObjectNum);
         $this->maxObjectNum = $maxObjectNum;
         return $this;
     }
@@ -105,28 +99,37 @@ class Config extends SplBean
 
     public function setMinObjectNum(int $minObjectNum): Config
     {
-        if ($minObjectNum < 0) {
-            throw new Exception('min num must not be negative');
-        }
-        if($minObjectNum > $this->maxObjectNum){
-            throw new Exception('min num is bigger than max');
-        }
+        $this->validateMinimum($minObjectNum);
+        $this->validateObjectRange($minObjectNum, $this->maxObjectNum);
         $this->minObjectNum = $minObjectNum;
         return $this;
     }
 
     protected function initialize(): void
     {
-        if ($this->maxObjectNum < 1) {
-            throw new Exception('max num must be positive');
+        $this->validatePositive($this->maxObjectNum, 'max num must be positive');
+        $this->validateMinimum($this->minObjectNum);
+        $this->validatePositive($this->intervalCheckBatchSize, 'interval check batch size must be positive');
+        $this->validateObjectRange($this->minObjectNum, $this->maxObjectNum);
+    }
+
+    private function validatePositive(int $value, string $message): void
+    {
+        if ($value < 1) {
+            throw new Exception($message);
         }
-        if ($this->minObjectNum < 0) {
+    }
+
+    private function validateMinimum(int $min): void
+    {
+        if ($min < 0) {
             throw new Exception('min num must not be negative');
         }
-        if ($this->intervalCheckBatchSize < 1) {
-            throw new Exception('interval check batch size must be positive');
-        }
-        if($this->minObjectNum > $this->maxObjectNum){
+    }
+
+    private function validateObjectRange(int $min, int $max): void
+    {
+        if ($min > $max) {
             throw new Exception('min num is bigger than max');
         }
     }

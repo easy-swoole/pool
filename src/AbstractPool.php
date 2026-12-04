@@ -116,14 +116,7 @@ abstract class AbstractPool
          */
         if ($this->isPoolObject($obj) && (!$this->isInPool($obj))) {
             $hash = spl_object_hash($obj);
-            /*
-             * 主动回收可能存在的上下文
-            */
-            $cid = Coroutine::getCid();
-            //因为该object不一定是defer出去的
-            if (isset($this->deferContextObj[$cid]) && (spl_object_hash($this->deferContextObj[$cid]) === $hash)) {
-                unset($this->deferContextObj[$cid]);
-            }
+            $this->clearDeferContext($obj);
             //标记为在pool内
             $this->objHashInPool[$hash] = true;
             try {
@@ -132,11 +125,8 @@ abstract class AbstractPool
                 return true;
             } catch (\Throwable $throwable) {
                 // 非关键位置没必要抛出异常导致进程意外结束
-                $class = get_class($obj);
-                trigger_error("{$class} objectRestore() error,{$throwable->getMessage()}");
-                //重新标记为非在pool状态,允许进行unset
-                $this->objHashInPool[$hash] = false;
-                $this->unsetObj($obj);
+                $this->reportCallbackError(get_class($obj), 'objectRestore', $throwable);
+                $this->discardPoolObject($obj);
             }
         }
         return false;
@@ -151,14 +141,7 @@ abstract class AbstractPool
     {
         if (!$this->isInPool($obj) && $this->isPoolObject($obj)) {
             $hash = spl_object_hash($obj);
-            /*
-             * 主动回收可能存在的上下文
-             */
-            $cid = Coroutine::getCid();
-            //因为该object不一定是defer出去的
-            if (isset($this->deferContextObj[$cid]) && (spl_object_hash($this->deferContextObj[$cid]) === $hash)) {
-                unset($this->deferContextObj[$cid]);
-            }
+            $this->clearDeferContext($obj);
 
             unset($this->objHashInPool[$hash]);
 
@@ -166,8 +149,7 @@ abstract class AbstractPool
                 $obj->gc();
             } catch (\Throwable $throwable) {
                 // 非关键位置没必要抛出异常导致进程意外结束
-                $class = get_class($obj);
-                trigger_error("{$class} gc() error,{$throwable->getMessage()}");
+                $this->reportCallbackError(get_class($obj), 'gc', $throwable);
             } finally {
                 $this->createdNum--;
             }
@@ -177,6 +159,26 @@ abstract class AbstractPool
         }
     }
 
+
+    private function clearDeferContext(object $obj): void
+    {
+        $cid = Coroutine::getCid();
+        if (($this->deferContextObj[$cid] ?? null) === $obj) {
+            unset($this->deferContextObj[$cid]);
+        }
+    }
+
+    private function discardPoolObject(ObjectInterface $obj): void
+    {
+        // unsetObj() only accepts objects marked as outside the pool.
+        $this->objHashInPool[spl_object_hash($obj)] = false;
+        $this->unsetObj($obj);
+    }
+
+    private function reportCallbackError(string $class, string $method, \Throwable $error): void
+    {
+        trigger_error("{$class} {$method}() error,{$error->getMessage()}");
+    }
 
     protected function intervalCheck(): void
     {
@@ -198,15 +200,12 @@ abstract class AbstractPool
                 try {
                     $healthy = $item->intervalCheck();
                 } catch (\Throwable $throwable) {
-                    $this->objHashInPool[spl_object_hash($item)] = false;
-                    $this->unsetObj($item);
-                    $class = get_class($item);
-                    trigger_error("{$class} intervalCheck() error,{$throwable->getMessage()}");
+                    $this->discardPoolObject($item);
+                    $this->reportCallbackError(get_class($item), 'intervalCheck', $throwable);
                     continue;
                 }
                 if (!$healthy || $this->destroy) {
-                    $this->objHashInPool[spl_object_hash($item)] = false;
-                    $this->unsetObj($item);
+                    $this->discardPoolObject($item);
                 } else {
                     $channel->push($item);
                 }
@@ -232,8 +231,7 @@ abstract class AbstractPool
                     break;
                 }
             } catch (\Throwable $throwable) {
-                $class = static::class;
-                trigger_error("{$class} createObject() error,{$throwable->getMessage()}");
+                $this->reportCallbackError(static::class, 'createObject', $throwable);
                 break;
             }
             $currentAdd++;
@@ -296,14 +294,8 @@ abstract class AbstractPool
         * 懒惰模式，可以提前创建 pool对象，因此调用钱执行初始化检测
         */
         $this->init();
-        if ($this->intervalCheckTimerId && Timer::exists($this->intervalCheckTimerId)) {
-            Timer::clear($this->intervalCheckTimerId);
-            $this->intervalCheckTimerId = null;
-        }
-        if ($this->loadAverageTimerId && Timer::exists($this->loadAverageTimerId)) {
-            Timer::clear($this->loadAverageTimerId);
-            $this->loadAverageTimerId = null;
-        }
+        $this->clearTimer($this->intervalCheckTimerId);
+        $this->clearTimer($this->loadAverageTimerId);
 
         if($this->poolChannel){
             while (!$this->poolChannel->isEmpty()) {
@@ -311,13 +303,20 @@ abstract class AbstractPool
                 if (!$item) {
                     continue;
                 }
-                $this->objHashInPool[spl_object_hash($item)] = false;
-                $this->unsetObj($item);
+                $this->discardPoolObject($item);
             }
 
             $this->poolChannel->close();
             $this->poolChannel = null;
         }
+    }
+
+    private function clearTimer(?int &$timerId): void
+    {
+        if ($timerId !== null && Timer::exists($timerId)) {
+            Timer::clear($timerId);
+        }
+        $timerId = null;
     }
 
     function reset(): AbstractPool
@@ -397,13 +396,12 @@ abstract class AbstractPool
 
         $this->loadShrinkRunning = true;
         try {
-            $average = $this->getLoadAverageTime();
+            $load = $this->collectLoadWindow();
             $config = $this->getConfig();
-            if (!($config->getWaitLoadAverageTime() > $average)) {
+            if (!($config->getWaitLoadAverageTime() > $load['average'])) {
                 return;
             }
-            // getLoadAverageTime() has trimmed both arrays to the current window.
-            if (array_sum($this->getObjWaitTimeInfo) > 0 && array_sum($this->objectUseTimesInfo) === 0) {
+            if ($load['waitingWithoutSuccess']) {
                 return;
             }
 
@@ -420,8 +418,7 @@ abstract class AbstractPool
                 if (!$object) {
                     break;
                 }
-                $this->objHashInPool[spl_object_hash($object)] = false;
-                $this->unsetObj($object);
+                $this->discardPoolObject($object);
                 $remaining--;
             }
         } finally {
@@ -431,29 +428,32 @@ abstract class AbstractPool
 
     protected function getLoadAverageTime():float
     {
+        return $this->collectLoadWindow()['average'];
+    }
+
+    /** @return array{average: float, waitingWithoutSuccess: bool} */
+    private function collectLoadWindow(): array
+    {
         $currentKey = time();
-        $getObjWaitTimeInfo = [];
-        $getObjWaitTime = 0;
-        $objectUseTimesInfo = [];
-        $objectUseTimes = 0;
-        $index = 0;
-        while ($index < 15) {
-            if(isset($this->getObjWaitTimeInfo[$currentKey])){
-                $getObjWaitTimeInfo[$currentKey] = $this->getObjWaitTimeInfo[$currentKey];
-                $getObjWaitTime += $getObjWaitTimeInfo[$currentKey];
-                $objectUseTimesInfo[$currentKey] = $this->objectUseTimesInfo[$currentKey] ?? 0;
-                $objectUseTimes += $objectUseTimesInfo[$currentKey];
+        $waitTimes = [];
+        $waitTime = 0.0;
+        $useCounts = [];
+        $useCount = 0;
+        for ($index = 0; $index < 15; $index++, $currentKey--) {
+            if (isset($this->getObjWaitTimeInfo[$currentKey])) {
+                $waitTimes[$currentKey] = $this->getObjWaitTimeInfo[$currentKey];
+                $waitTime += $waitTimes[$currentKey];
+                $useCounts[$currentKey] = $this->objectUseTimesInfo[$currentKey] ?? 0;
+                $useCount += $useCounts[$currentKey];
             }
-            $currentKey--;
-            $index++;
         }
-        $this->getObjWaitTimeInfo = $getObjWaitTimeInfo;
-        $this->objectUseTimesInfo = $objectUseTimesInfo;
-        $average = 0;
-        if($objectUseTimes > 0){
-            $average = $getObjWaitTime / $objectUseTimes;
-        }
-        return $average;
+        $this->getObjWaitTimeInfo = $waitTimes;
+        $this->objectUseTimesInfo = $useCounts;
+
+        return [
+            'average' => $useCount > 0 ? $waitTime / $useCount : 0.0,
+            'waitingWithoutSuccess' => $waitTime > 0 && $useCount === 0,
+        ];
     }
 
     function status():array
