@@ -324,6 +324,37 @@ class PoolRegressionTest extends TestCase
         });
     }
 
+    public function testBorrowWaitingPopThrowsDestroyedWhenPoolIsDestroyed(): void
+    {
+        Coroutine\run(function () {
+            $pool = new RegressionPool(new Config([
+                'minObjectNum' => 0, 'maxObjectNum' => 1, 'intervalCheckTime' => 0,
+            ]));
+            $borrowed = $pool->getObj();
+            $done = new Channel(1);
+            $error = null;
+            Coroutine::create(static function () use ($pool, $done, &$error): void {
+                try {
+                    $pool->getObj(1.0);
+                } catch (\Throwable $caught) {
+                    $error = $caught;
+                } finally {
+                    $done->push(true);
+                }
+            });
+            try {
+                $pool->destroy();
+                $this->assertTrue($done->pop(1.0));
+                $this->assertInstanceOf(PoolException::class, $error);
+                $this->assertNotInstanceOf(\EasySwoole\Pool\Exception\PoolEmpty::class, $error);
+                $this->assertSame('pool is already destroyed', $error->getMessage());
+            } finally {
+                $pool->unsetObj($borrowed);
+                $pool->destroy();
+            }
+        });
+    }
+
     public function testBorrowCheckPropagatesFinalException(): void
     {
         Coroutine\run(function () {

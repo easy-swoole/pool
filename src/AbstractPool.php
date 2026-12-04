@@ -68,6 +68,9 @@ abstract class AbstractPool
             $this->getObjWaitTimeInfo[$timeKey] = ($this->getObjWaitTimeInfo[$timeKey] ?? 0) + $takeTime;
 
             if (!$object) {
+                if ($this->destroy) {
+                    throw new Exception("pool is already destroyed");
+                }
                 throw new PoolEmpty();
             }
 
@@ -331,16 +334,13 @@ abstract class AbstractPool
     public function invoke(callable $call, float|null $timeout = null)
     {
         $obj = $this->getObj($timeout);
-        if ($obj) {
-            try {
-                return call_user_func($call, $obj);
-            } catch (\Throwable $throwable) {
-                throw $throwable;
-            } finally {
-                $this->recycleObj($obj);
-            }
-        } else {
-            throw new PoolEmpty( "pool is empty");
+        if (!$obj) {
+            throw new PoolEmpty("pool is empty");
+        }
+        try {
+            return call_user_func($call, $obj);
+        } finally {
+            $this->recycleObj($obj);
         }
     }
 
@@ -351,27 +351,26 @@ abstract class AbstractPool
             return $this->deferContextObj[$cid];
         }
         $obj = $this->getObj($timeout);
-        if ($obj) {
-            $this->deferContextObj[$cid] = $obj;
-            // Manual recycle/unset clears the object, but not the exit callback.
-            if (!isset($this->deferRegistered[$cid])) {
-                $this->deferRegistered[$cid] = true;
-                Coroutine::defer(function () use ($cid) {
-                    try {
-                        if (isset($this->deferContextObj[$cid])) {
-                            $obj = $this->deferContextObj[$cid];
-                            unset($this->deferContextObj[$cid]);
-                            $this->recycleObj($obj);
-                        }
-                    } finally {
-                        unset($this->deferRegistered[$cid]);
-                    }
-                });
-            }
-            return $obj;
-        } else {
-            throw new PoolEmpty( "pool is empty");
+        if (!$obj) {
+            throw new PoolEmpty("pool is empty");
         }
+        $this->deferContextObj[$cid] = $obj;
+        // Manual recycle/unset clears the object, but not the exit callback.
+        if (!isset($this->deferRegistered[$cid])) {
+            $this->deferRegistered[$cid] = true;
+            Coroutine::defer(function () use ($cid) {
+                try {
+                    if (isset($this->deferContextObj[$cid])) {
+                        $obj = $this->deferContextObj[$cid];
+                        unset($this->deferContextObj[$cid]);
+                        $this->recycleObj($obj);
+                    }
+                } finally {
+                    unset($this->deferRegistered[$cid]);
+                }
+            });
+        }
+        return $obj;
     }
 
     private function init(): void
