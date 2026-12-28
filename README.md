@@ -20,7 +20,7 @@
 composer require easyswoole/pool
 ```
 
-当前 `composer.json` 要求 PHP >= 8.1、JSON 扩展，以及 `easyswoole/spl` ^2.1、`easyswoole/utility` ^1.4、`easyswoole/component` ^2.4。
+当前 `composer.json` 要求 PHP >= 8.1、JSON 扩展，以及 `easyswoole/spl` ^2.1 和 `easyswoole/component` ^2.4。
 
 实际运行还需要 Swoole 扩展及其 Coroutine、Channel、Timer 功能；当前 Composer 依赖没有声明 `ext-swoole`，安装成功不代表运行环境已就绪。对象借用、归还、预热及依赖协程上下文的操作应在 Swoole 协程内执行。实际客户端如需协程 hook，应按该客户端要求启用。
 
